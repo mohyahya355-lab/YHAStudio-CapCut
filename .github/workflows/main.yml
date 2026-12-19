@@ -16,6 +16,378 @@ jobs:
       - name: Ekstrak proyek dari ZIP
         run: unzip -o yhastudio-capcut-android.zip -d project
 
+      - name: Pasang MainActivity.kt (Fix Simpan Video)
+        run: |
+          cat << 'KOTLIN_EOF' > project/app/src/main/java/com/yhastudio/app/MainActivity.kt
+          package com.yhastudio.app
+
+          import android.Manifest
+          import android.annotation.SuppressLint
+          import android.app.Activity
+          import android.content.ContentValues
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Environment
+          import android.provider.MediaStore
+          import android.util.Base64
+          import android.view.View
+          import android.webkit.JavascriptInterface
+          import android.webkit.PermissionRequest
+          import android.webkit.ValueCallback
+          import android.webkit.WebChromeClient
+          import android.webkit.WebResourceRequest
+          import android.webkit.WebResourceResponse
+          import android.webkit.WebSettings
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
+          import android.widget.ProgressBar
+          import android.widget.Toast
+          import androidx.activity.OnBackPressedCallback
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.content.ContextCompat
+          import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+          import androidx.webkit.WebViewAssetLoader
+          import java.io.File
+          import java.io.FileOutputStream
+          import java.io.OutputStream
+          import java.util.UUID
+          import java.util.concurrent.ConcurrentHashMap
+
+          class MainActivity : AppCompatActivity() {
+
+              private lateinit var webView: WebView
+              private lateinit var progressBar: ProgressBar
+              private var fileUploadCallback: ValueCallback<Array<Uri>>? = null
+              private var pendingWebPermission: PermissionRequest? = null
+
+              private val localAppUrl = "https://appassets.androidplatform.net/assets/index.html"
+
+              private val fileChooserLauncher = registerForActivityResult(
+                  ActivityResultContracts.StartActivityForResult()
+              ) { result ->
+                  val callback = fileUploadCallback
+                  fileUploadCallback = null
+                  if (callback == null) return@registerForActivityResult
+                  val uris: Array<Uri>? = if (result.resultCode == Activity.RESULT_OK) {
+                      val data = result.data
+                      val clipData = data?.clipData
+                      when {
+                          clipData != null && clipData.itemCount > 0 ->
+                              Array(clipData.itemCount) { i -> clipData.getItemAt(i).uri }
+                          data?.data != null -> arrayOf(data.data!!)
+                          else -> null
+                      }
+                  } else {
+                      null
+                  }
+                  callback.onReceiveValue(uris)
+              }
+
+              private val audioPermissionLauncher = registerForActivityResult(
+                  ActivityResultContracts.RequestPermission()
+              ) { granted ->
+                  val req = pendingWebPermission
+                  pendingWebPermission = null
+                  if (req != null) {
+                      if (granted) req.grant(req.resources) else req.deny()
+                  }
+              }
+
+              @SuppressLint("SetJavaScriptEnabled")
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  installSplashScreen()
+                  super.onCreate(savedInstanceState)
+                  setContentView(R.layout.activity_main)
+
+                  webView = findViewById(R.id.webView)
+                  progressBar = findViewById(R.id.progressBar)
+
+                  val assetLoader = WebViewAssetLoader.Builder()
+                      .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
+                      .build()
+
+                  webView.settings.apply {
+                      javaScriptEnabled = true
+                      domStorageEnabled = true
+                      databaseEnabled = true
+                      mediaPlaybackRequiresUserGesture = false
+                      allowFileAccess = true
+                      allowContentAccess = true
+                      cacheMode = WebSettings.LOAD_DEFAULT
+                      mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                      useWideViewPort = true
+                      loadWithOverviewMode = true
+                  }
+
+                  webView.addJavascriptInterface(DownloadBridge(), "AndroidDownload")
+
+                  webView.webViewClient = object : WebViewClient() {
+                      override fun shouldInterceptRequest(
+                          view: WebView,
+                          request: WebResourceRequest
+                      ): WebResourceResponse? {
+                          return assetLoader.shouldInterceptRequest(request.url)
+                      }
+
+                      override fun shouldOverrideUrlLoading(
+                          view: WebView,
+                          request: WebResourceRequest
+                      ): Boolean {
+                          val url = request.url.toString()
+                          if (url.startsWith("https://appassets.androidplatform.net/")) return false
+                          return try {
+                              startActivity(Intent(Intent.ACTION_VIEW, request.url))
+                              true
+                          } catch (_: Exception) {
+                              false
+                          }
+                      }
+
+                      override fun onPageFinished(view: WebView, url: String) {
+                          super.onPageFinished(view, url)
+                          progressBar.visibility = View.GONE
+                          injectBlobDownloadHook(view)
+                      }
+                  }
+
+                  webView.webChromeClient = object : WebChromeClient() {
+                      override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                          if (newProgress in 1..99) {
+                              progressBar.visibility = View.VISIBLE
+                              progressBar.progress = newProgress
+                          } else {
+                              progressBar.visibility = View.GONE
+                          }
+                      }
+
+                      override fun onShowFileChooser(
+                          webView: WebView?,
+                          filePathCallback: ValueCallback<Array<Uri>>?,
+                          fileChooserParams: FileChooserParams?
+                      ): Boolean {
+                          fileUploadCallback?.onReceiveValue(null)
+                          fileUploadCallback = filePathCallback
+                          val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                              addCategory(Intent.CATEGORY_OPENABLE)
+                              type = "*/*"
+                          }
+                          return try {
+                              fileChooserLauncher.launch(Intent.createChooser(intent, "Pilih File"))
+                              true
+                          } catch (_: Exception) {
+                              fileUploadCallback?.onReceiveValue(null)
+                              fileUploadCallback = null
+                              false
+                          }
+                      }
+
+                      override fun onPermissionRequest(request: PermissionRequest) {
+                          runOnUiThread {
+                              val needsAudio = request.resources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
+                              if (needsAudio && ContextCompat.checkSelfPermission(
+                                      this@MainActivity,
+                                      Manifest.permission.RECORD_AUDIO
+                                  ) != PackageManager.PERMISSION_GRANTED
+                              ) {
+                                  pendingWebPermission?.deny()
+                                  pendingWebPermission = request
+                                  audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                              } else {
+                                  request.grant(request.resources)
+                              }
+                          }
+                      }
+                  }
+
+                  webView.setDownloadListener { url, _, _, mimeType, _ ->
+                      if (url.startsWith("blob:") || url.startsWith("data:")) {
+                          val cleanMime = mimeType.substringBefore(';').trim().ifBlank { "application/octet-stream" }
+                          val ext = when {
+                              cleanMime.contains("mp4") -> ".mp4"
+                              cleanMime.contains("webm") -> ".webm"
+                              cleanMime.contains("wav") -> ".wav"
+                              cleanMime.contains("mpeg") || cleanMime.contains("mp3") -> ".mp3"
+                              cleanMime.contains("json") -> ".json"
+                              else -> ""
+                          }
+                          val escapedUrl = url.replace("\\", "\\\\").replace("\"", "\\\"")
+                          webView.evaluateJavascript(
+                              "if(window.__yhaSaveUrlToAndroid){window.__yhaSaveUrlToAndroid(\"$escapedUrl\",\"YHAStudio-Export$ext\",\"$cleanMime\");}",
+                              null
+                          )
+                      }
+                  }
+
+                  onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+                      override fun handleOnBackPressed() {
+                          if (webView.canGoBack()) webView.goBack() else finish()
+                      }
+                  })
+
+                  webView.loadUrl(localAppUrl)
+              }
+
+              private fun injectBlobDownloadHook(view: WebView) {
+                  val hookJs = """
+                      (function() {
+                          if (window.__yhaAndroidDownloadHooked) return;
+                          window.__yhaAndroidDownloadHooked = true;
+
+                          async function sendBlobChunked(blob, filename, fallbackMime) {
+                              const cleanMime = String(blob.type || fallbackMime || 'application/octet-stream').split(';')[0].trim() || 'application/octet-stream';
+                              const id = window.AndroidDownload.beginFile(filename, cleanMime);
+                              if (!id) return;
+                              const buf = await blob.arrayBuffer();
+                              const bytes = new Uint8Array(buf);
+                              const chunkBytes = 49152;
+                              for (let i = 0; i < bytes.length; i += chunkBytes) {
+                                  const slice = bytes.subarray(i, Math.min(i + chunkBytes, bytes.length));
+                                  let bin = '';
+                                  for (let j = 0; j < slice.length; j++) bin += String.fromCharCode(slice[j]);
+                                  window.AndroidDownload.appendChunk(id, btoa(bin));
+                              }
+                              window.AndroidDownload.finishFile(id);
+                          }
+
+                          window.__yhaSaveUrlToAndroid = async function(href, filename, fallbackMime) {
+                              try {
+                                  const res = await fetch(href);
+                                  const blob = await res.blob();
+                                  await sendBlobChunked(blob, filename || 'YHAStudio-File', fallbackMime);
+                              } catch (err) {
+                                  window.AndroidDownload.notifyError(String(err && err.message ? err.message : err));
+                              }
+                          };
+
+                          document.addEventListener('click', function(ev) {
+                              const a = ev.target && ev.target.closest ? ev.target.closest('a[download]') : null;
+                              if (!a) return;
+                              const href = a.getAttribute('href') || '';
+                              if (!href.startsWith('blob:') && !href.startsWith('data:')) return;
+                              ev.preventDefault();
+                              window.__yhaSaveUrlToAndroid(href, a.getAttribute('download') || 'YHAStudio-File', '');
+                          }, true);
+
+                          const origClick = HTMLAnchorElement.prototype.click;
+                          HTMLAnchorElement.prototype.click = function() {
+                              const href = this.getAttribute ? (this.getAttribute('href') || '') : '';
+                              const dl = this.getAttribute ? this.getAttribute('download') : null;
+                              if (dl !== null && (href.startsWith('blob:') || href.startsWith('data:'))) {
+                                  window.__yhaSaveUrlToAndroid(href, dl || 'YHAStudio-File', '');
+                                  return;
+                              }
+                              return origClick.apply(this, arguments);
+                          };
+                      })();
+                  """.trimIndent()
+                  view.evaluateJavascript(hookJs, null)
+              }
+
+              private data class ActiveDownload(
+                  val fileName: String,
+                  val stream: OutputStream,
+                  val mediaUri: Uri?
+              )
+
+              inner class DownloadBridge {
+                  private val activeDownloads = ConcurrentHashMap<String, ActiveDownload>()
+
+                  @JavascriptInterface
+                  fun notifyError(msg: String) {
+                      runOnUiThread {
+                          Toast.makeText(this@MainActivity, "Gagal menyimpan: $msg", Toast.LENGTH_LONG).show()
+                      }
+                  }
+
+                  @JavascriptInterface
+                  fun beginFile(fileName: String, mimeType: String): String {
+                      return try {
+                          val safeName = fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "YHAStudio_File" }
+                          val cleanMime = mimeType.substringBefore(';').trim().ifBlank { "application/octet-stream" }
+                          val id = UUID.randomUUID().toString()
+
+                          runOnUiThread {
+                              Toast.makeText(this@MainActivity, "Menyimpan $safeName...", Toast.LENGTH_SHORT).show()
+                          }
+
+                          val active = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                              val values = ContentValues().apply {
+                                  put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                                  put(MediaStore.Downloads.MIME_TYPE, cleanMime)
+                                  put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                                  put(MediaStore.Downloads.IS_PENDING, 1)
+                              }
+                              val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                                  ?: throw IllegalStateException("Gagal membuat file di Downloads")
+                              val os = contentResolver.openOutputStream(uri)
+                                  ?: throw IllegalStateException("Gagal membuka file")
+                              ActiveDownload(safeName, os, uri)
+                          } else {
+                              @Suppress("DEPRECATION")
+                              val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                              if (!dir.exists()) dir.mkdirs()
+                              ActiveDownload(safeName, FileOutputStream(File(dir, safeName)), null)
+                          }
+
+                          activeDownloads[id] = active
+                          id
+                      } catch (e: Exception) {
+                          notifyError(e.message ?: "error")
+                          ""
+                      }
+                  }
+
+                  @JavascriptInterface
+                  fun appendChunk(id: String, base64Chunk: String) {
+                      val active = activeDownloads[id] ?: return
+                      try {
+                          if (base64Chunk.isNotEmpty()) {
+                              val bytes = Base64.decode(base64Chunk, Base64.NO_WRAP)
+                              active.stream.write(bytes)
+                          }
+                      } catch (e: Exception) {
+                          activeDownloads.remove(id)
+                          try { active.stream.close() } catch (_: Exception) {}
+                          notifyError(e.message ?: "error")
+                      }
+                  }
+
+                  @JavascriptInterface
+                  fun finishFile(id: String) {
+                      val active = activeDownloads.remove(id) ?: return
+                      try {
+                          active.stream.flush()
+                          active.stream.close()
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && active.mediaUri != null) {
+                              val values = ContentValues().apply {
+                                  put(MediaStore.Downloads.IS_PENDING, 0)
+                              }
+                              contentResolver.update(active.mediaUri, values, null, null)
+                          }
+                          runOnUiThread {
+                              Toast.makeText(
+                                  this@MainActivity,
+                                  "Tersimpan di folder Download: ${active.fileName}",
+                                  Toast.LENGTH_LONG
+                              ).show()
+                          }
+                      } catch (e: Exception) {
+                          notifyError(e.message ?: "error")
+                      }
+                  }
+              }
+
+              override fun onDestroy() {
+                  webView.destroy()
+                  super.onDestroy()
+              }
+          }
+          KOTLIN_EOF
+
       - name: Siapkan Java 17
         uses: actions/setup-java@v4
         with:

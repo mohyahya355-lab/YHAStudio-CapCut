@@ -1,0 +1,59 @@
+name: Build YHAStudio CapCut APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout kode
+        uses: actions/checkout@v4
+
+      - name: Ekstrak proyek dari ZIP
+        run: unzip -o yhastudio-capcut-android.zip -d project
+
+      - name: Siapkan Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Siapkan Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Buat keystore tanda tangan otomatis
+        run: |
+          keytool -genkey -v \
+            -keystore ${{ github.workspace }}/yhastudio-release.jks \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -alias yhastudio \
+            -storepass yhastudio123 \
+            -keypass yhastudio123 \
+            -dname "CN=YHAStudio, OU=Mobile, O=YHAStudio, L=Ponorogo, ST=Jawa Timur, C=ID"
+
+      - name: Build Signed APK & AAB
+        working-directory: project
+        env:
+          KEYSTORE_PATH: ${{ github.workspace }}/yhastudio-release.jks
+          KEYSTORE_PASSWORD: yhastudio123
+          KEY_ALIAS: yhastudio
+          KEY_PASSWORD: yhastudio123
+        run: gradle assembleRelease bundleRelease
+
+      - name: Upload YHAStudio CapCut APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: YHAStudio-CapCut-APK
+          path: project/app/build/outputs/apk/release/app-release.apk
+
+      - name: Upload YHAStudio CapCut AAB
+        uses: actions/upload-artifact@v4
+        with:
+          name: YHAStudio-CapCut-AAB
+          path: project/app/build/outputs/bundle/release/app-release.aab
